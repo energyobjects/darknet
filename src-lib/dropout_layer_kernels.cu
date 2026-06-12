@@ -23,7 +23,7 @@ __global__ void dropblock_fast_kernel(float *rand, float prob, int w, int h, int
 
 	int i;
 	for (i = id; i < spatial; i += threads) {
-		int index = b*spatial*f + f*spatial + i;
+		int index = b*filters*spatial + f*spatial + i;
 
 		if (rand[index] < prob) {
 			//Chose with the lowest rand[i]

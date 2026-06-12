@@ -391,7 +391,7 @@ __global__ void gradient_array_mish_kernel(int n, float *activation_input_gpu, f
 		const float sp = softplus_kernel(inp, MISH_THRESHOLD);
 		const float grad_sp = -expm1f(-sp);
 		//const float grad_sp = 1 - expf(-sp);
-		const float tsp = tanh(sp);
+		const float tsp = tanhf(sp);
 		const float grad_tsp = (1 - tsp*tsp) * grad_sp;
 		const float grad = inp * grad_tsp + tsp;
 		delta[i] *= grad;

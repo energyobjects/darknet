@@ -193,7 +193,7 @@ __global__ void normalize_delta_kernel(int N, float *x, float *mean, float *vari
 	if (index >= N) return;
 	int f = (index/spatial)%filters;
 
-	delta[index] = delta[index] * 1.F/(sqrtf(variance[f]) + .000001f) + variance_delta[f] * 2. * (x[index] - mean[f]) / (spatial * batch) + mean_delta[f]/(spatial*batch);
+	delta[index] = delta[index] * 1.F/(sqrtf(variance[f]) + .000001f) + variance_delta[f] * 2.f * (x[index] - mean[f]) / (spatial * batch) + mean_delta[f]/(spatial*batch);
 }
 
 void normalize_delta_gpu(float *x, float *mean, float *variance, float *mean_delta, float *variance_delta, int batch, int filters, int spatial, float *delta)
@@ -354,7 +354,8 @@ __global__ void variance_kernel(float *x, float *mean, int batch, int filters, i
 	for(j = 0; j < batch; ++j){
 		for(k = 0; k < spatial; ++k){
 			int index = j*filters*spatial + i*spatial + k;
-			variance[i] += powf((x[index] - mean[i]), 2);
+			const float d = x[index] - mean[i];
+			variance[i] += d * d;
 		}
 	}
 	variance[i] *= scale;
@@ -551,7 +552,8 @@ __global__ void  fast_variance_kernel(float *x, float *mean, int batch, int filt
 		for(i = 0; i < spatial; i += threads){
 			int index = j*spatial*filters + filter*spatial + i + id;
 
-			local[id] += (i+id < spatial) ? powf((x[index] - mean[filter]), 2) : 0;
+			const float d = x[index] - mean[filter];
+			local[id] += (i+id < spatial) ? d * d : 0;
 		}
 	}
 	__syncthreads();
@@ -591,7 +593,7 @@ __global__ void  fast_v_cbn_kernel(const float *x, float *mean, int batch, int f
 		for (i = 0; i < spatial; i += threads) {
 			int index = j*spatial*filters + filter*spatial + i + id;
 
-			local[id] += (i + id < spatial) ? powf(x[index], 2) : 0;
+			local[id] += (i + id < spatial) ? x[index] * x[index] : 0;
 		}
 	}
 	__syncthreads();
@@ -1266,7 +1268,7 @@ __global__ void softmax_x_ent_kernel(int n, float *pred, float *truth, float *de
 	if (i < n) {
 		float t = truth[i];
 		float p = pred[i];
-		error[i] = (t) ? -log(p) : 0;
+		error[i] = (t) ? -logf(p) : 0;
 		delta[i] = t - p;
 	}
 }
@@ -1356,11 +1358,12 @@ __device__ void softmax_device(int n, float *input, float temp, float *output)
 	float sum = 0;
 	float largest = -INFINITY;
 	for(i = 0; i < n; ++i){
-		int val = input[i];
+		float val = input[i];
 		largest = (val>largest) ? val : largest;
 	}
+	const float largest_over_temp = largest/temp;
 	for(i = 0; i < n; ++i){
-		float e = exp(input[i]/temp - largest/temp);
+		float e = expf(input[i]/temp - largest_over_temp);
 		sum += e;
 		output[i] = e;
 	}
@@ -1392,11 +1395,12 @@ __device__ void softmax_device_new_api(float *input, int n, float temp, int stri
 	float sum = 0;
 	float largest = -INFINITY;
 	for (i = 0; i < n; ++i) {
-		int val = input[i*stride];
+		float val = input[i*stride];
 		largest = (val>largest) ? val : largest;
 	}
+	const float largest_over_temp = largest / temp;
 	for (i = 0; i < n; ++i) {
-		float e = expf(input[i*stride] / temp - largest / temp);
+		float e = expf(input[i*stride] / temp - largest_over_temp);
 		sum += e;
 		output[i*stride] = e;
 	}
