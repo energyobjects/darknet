@@ -88,7 +88,7 @@ __device__ float bilinear_interpolate_kernel(float *image, int w, int h, float x
 	return val;
 }
 
-__global__ void levels_image_kernel(float *image, float *rand, int batch, int w, int h, int train, float saturation, float exposure, float translate, float scale, float shift)
+__global__ void levels_image_kernel(float * __restrict__ image, const float * __restrict__ rand, int batch, int w, int h, int train, float saturation, float exposure, float translate, float scale, float shift)
 {
 	int size = batch * w * h;
 	int id = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
@@ -129,7 +129,7 @@ __global__ void levels_image_kernel(float *image, float *rand, int batch, int w,
 	image[x + w*(y + h*2)] = rgb.z*scale + translate + (bshift - .5)*shift;
 }
 
-__global__ void forward_crop_layer_kernel(float *input, float *rand, int size, int c, int h, int w, int crop_height, int crop_width, int train, int flip, float angle, float *output)
+__global__ void forward_crop_layer_kernel(float * __restrict__ input, const float * __restrict__ rand, int size, int c, int h, int w, int crop_height, int crop_width, int train, int flip, float angle, float * __restrict__ output)
 {
 	int id = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if(id >= size) return;
@@ -167,8 +167,10 @@ __global__ void forward_crop_layer_kernel(float *input, float *rand, int size, i
 	float x = (flip) ? w - dw - j - 1 : j + dw;
 	float y = i + dh;
 
-	float rx = cos(angle)*(x-cx) - sin(angle)*(y-cy) + cx;
-	float ry = sin(angle)*(x-cx) + cos(angle)*(y-cy) + cy;
+	float cos_a, sin_a;
+	sincosf(angle, &sin_a, &cos_a);
+	float rx = cos_a*(x-cx) - sin_a*(y-cy) + cx;
+	float ry = sin_a*(x-cx) + cos_a*(y-cy) + cy;
 
 	output[count] = bilinear_interpolate_kernel(input, w, h, rx, ry, k);
 }

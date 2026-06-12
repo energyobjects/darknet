@@ -33,7 +33,10 @@ __device__ float relie_activate_kernel(float x){return (x>0) ? x : .01f*x;}
 __device__ float ramp_activate_kernel(float x){return x*(x>0)+.1f*x;}
 __device__ float leaky_activate_kernel(float x){return (x>0) ? x : .1f*x;}
 __device__ float tanh_activate_kernel(float x){return (2/(1 + expf(-2*x)) - 1);}
-__device__ float gelu_activate_kernel(float x){return (0.5*x*(1 + tanhf(0.797885*x + 0.035677*powf(x, 3))));}
+__device__ float gelu_activate_kernel(float x) {
+	const float x3 = x * x * x;
+	return 0.5f * x * (1.0f + tanhf(__fmaf_rn(0.035677f, x3, 0.797885f * x)));
+}
 __device__ float softplus_kernel(float x, float threshold = 20) {
 	if (x > threshold) return x;                // too large
 	else if (x < -threshold) return expf(x);    // too small
@@ -74,10 +77,12 @@ __device__ float relie_gradient_kernel(float x){return (x>0) ? 1 : .01f;}
 __device__ float ramp_gradient_kernel(float x){return (x>0)+.1f;}
 __device__ float leaky_gradient_kernel(float x){return (x>0) ? 1 : .1f;}
 __device__ float tanh_gradient_kernel(float x){return 1-x*x;}
-__device__ float sech_gpu(float x) { return 2 / (expf(x) + expf(-x)); }
 __device__ float gelu_gradient_kernel(float x) {
-	const float x3 = powf(x, 3);
-	return 0.5*tanhf(0.0356774*x3 + 0.797885*x) + (0.0535161*x3 + 0.398942*x) * powf(sech_gpu(0.0356774*x3 + 0.797885*x), 2) + 0.5;
+	const float x3 = x * x * x;
+	const float tanh_arg = __fmaf_rn(0.0356774f, x3, 0.797885f * x);
+	const float tanh_val = tanhf(tanh_arg);
+	const float sech2    = 1.0f - tanh_val * tanh_val;
+	return 0.5f * (tanh_val + 1.0f) + 0.5f * x * __fmaf_rn(0.0535161f, x3, 0.398942f * x) * sech2;
 }
 __device__ float plse_gradient_kernel(float x){return (x < 0 || x > 1) ? .01f : .125f;}
 __device__ float stair_gradient_kernel(float x)
@@ -168,7 +173,7 @@ __device__ float gradient_kernel(float x, ACTIVATION a)
 	return 0;
 }
 
-__global__ void binary_gradient_array_kernel(float *x, float *dy, int n, int s, BINARY_ACTIVATION a, float *dx)
+__global__ void binary_gradient_array_kernel(const float * __restrict__ x, const float * __restrict__ dy, int n, int s, BINARY_ACTIVATION a, float * __restrict__ dx)
 {
 	int id = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	int i = id % s;
@@ -190,7 +195,7 @@ void binary_gradient_array_gpu(float *x, float *dx, int n, int size, BINARY_ACTI
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void binary_activate_array_kernel(float *x, int n, int s, BINARY_ACTIVATION a, float *y)
+__global__ void binary_activate_array_kernel(const float * __restrict__ x, int n, int s, BINARY_ACTIVATION a, float * __restrict__ y)
 {
 	int id = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	int i = id % s;
@@ -216,7 +221,7 @@ __global__ void activate_array_kernel(float *x, int n, ACTIVATION a)
 
 
 
-__global__ void activate_array_swish_kernel(float *x, int n, float *output_sigmoid_gpu, float *output_gpu)
+__global__ void activate_array_swish_kernel(const float * __restrict__ x, int n, float * __restrict__ output_sigmoid_gpu, float * __restrict__ output_gpu)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i < n) {
@@ -260,7 +265,7 @@ __device__ float mish_yashas2(float x)
 }
 
 // https://github.com/digantamisra98/Mish
-__global__ void activate_array_mish_kernel(float *x, int n, float *activation_input, float *output_gpu)
+__global__ void activate_array_mish_kernel(const float * __restrict__ x, int n, float * __restrict__ activation_input, float * __restrict__ output_gpu)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i < n) {
@@ -287,7 +292,7 @@ __device__ float hard_mish_yashas(float x)
 	return 0;
 }
 
-__global__ void activate_array_hard_mish_kernel(float *x, int n, float *activation_input, float *output_gpu)
+__global__ void activate_array_hard_mish_kernel(const float * __restrict__ x, int n, float * __restrict__ activation_input, float * __restrict__ output_gpu)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i < n) {
@@ -361,14 +366,14 @@ __global__ void activate_array_relu6_kernel(float *x, int n)
 	}
 }
 
-__global__ void gradient_array_kernel(float *x, int n, ACTIVATION a, float *delta)
+__global__ void gradient_array_kernel(const float * __restrict__ x, int n, ACTIVATION a, float * __restrict__ delta)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if(i < n) delta[i] *= gradient_kernel(x[i], a);
 }
 
 // https://github.com/BVLC/caffe/blob/04ab089db018a292ae48d51732dd6c66766b36b6/src/caffe/layers/swish_layer.cu#L28-L30
-__global__ void gradient_array_swish_kernel(float *x, int n, float *sigmoid_gpu, float *delta)
+__global__ void gradient_array_swish_kernel(const float * __restrict__ x, int n, const float * __restrict__ sigmoid_gpu, float * __restrict__ delta)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i < n) {
@@ -378,7 +383,7 @@ __global__ void gradient_array_swish_kernel(float *x, int n, float *sigmoid_gpu,
 }
 
 // https://github.com/digantamisra98/Mish
-__global__ void gradient_array_mish_kernel(int n, float *activation_input_gpu, float *delta)
+__global__ void gradient_array_mish_kernel(int n, const float * __restrict__ activation_input_gpu, float * __restrict__ delta)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i < n) {
@@ -413,7 +418,7 @@ __device__ float hard_mish_yashas_grad(float x)
 	return 0;
 }
 
-__global__ void gradient_array_hard_mish_kernel(int n, float *activation_input_gpu, float *delta)
+__global__ void gradient_array_hard_mish_kernel(int n, const float * __restrict__ activation_input_gpu, float * __restrict__ delta)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i < n) {
@@ -423,7 +428,7 @@ __global__ void gradient_array_hard_mish_kernel(int n, float *activation_input_g
 	}
 }
 
-__global__ void gradient_array_leaky_kernel(float *x, int n, float *delta)
+__global__ void gradient_array_leaky_kernel(const float * __restrict__ x, int n, float * __restrict__ delta)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < n) {
@@ -431,7 +436,7 @@ __global__ void gradient_array_leaky_kernel(float *x, int n, float *delta)
 	}
 }
 
-__global__ void gradient_array_revleaky_kernel(float *x, int n, float *delta)
+__global__ void gradient_array_revleaky_kernel(const float * __restrict__ x, int n, float * __restrict__ delta)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < n) {
@@ -439,7 +444,7 @@ __global__ void gradient_array_revleaky_kernel(float *x, int n, float *delta)
 	}
 }
 
-__global__ void gradient_array_selu_kernel(float *x, int n, float *delta)
+__global__ void gradient_array_selu_kernel(const float * __restrict__ x, int n, float * __restrict__ delta)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < n) {
@@ -447,7 +452,7 @@ __global__ void gradient_array_selu_kernel(float *x, int n, float *delta)
 	}
 }
 
-__global__ void gradient_array_gelu_kernel(float *x, int n, float *delta)
+__global__ void gradient_array_gelu_kernel(const float * __restrict__ x, int n, float * __restrict__ delta)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < n) {
@@ -455,7 +460,7 @@ __global__ void gradient_array_gelu_kernel(float *x, int n, float *delta)
 	}
 }
 
-__global__ void gradient_array_logistic_kernel(float *x, int n, float *delta)
+__global__ void gradient_array_logistic_kernel(const float * __restrict__ x, int n, float * __restrict__ delta)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < n) {
@@ -463,7 +468,7 @@ __global__ void gradient_array_logistic_kernel(float *x, int n, float *delta)
 	}
 }
 
-__global__ void gradient_array_tanh_kernel(float *x, int n, float *delta)
+__global__ void gradient_array_tanh_kernel(const float * __restrict__ x, int n, float * __restrict__ delta)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < n) {
@@ -471,7 +476,7 @@ __global__ void gradient_array_tanh_kernel(float *x, int n, float *delta)
 	}
 }
 
-__global__ void gradient_array_hardtan_kernel(float *x, int n, float *delta)
+__global__ void gradient_array_hardtan_kernel(const float * __restrict__ x, int n, float * __restrict__ delta)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < n) {

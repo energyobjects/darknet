@@ -1,18 +1,6 @@
 #include "darknet_internal.hpp"
 
 
-__inline__ __device__
-float warpAllReduceSum(float val) {
-	for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2)
-#if CUDART_VERSION >= 9000
-		val += __shfl_xor_sync(0xffffffff, val, mask);
-#else
-		val += __shfl_xor(val, mask);
-#endif
-	return val;
-}
-
-
 __global__ void mean_array_kernel(float * __restrict__ src, int size, float alpha, float * __restrict__ avg)
 {
 	const int i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -158,20 +146,31 @@ void adam_gpu(int n, float *x, float *m, float *v, float B1, float B2, float rat
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
+__global__ void adam_update_kernel(int n, float * __restrict__ w, float * __restrict__ d,
+	float * __restrict__ m, float * __restrict__ v,
+	float B1, float B2, float eps, float decay, float rate, int batch,
+	float inv_b1t, float inv_b2t)
+{
+	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+
+	const float g  = d[i] - decay * batch * w[i];
+	const float mi = B1 * m[i] + (1.0f - B1) * g;
+	const float vi = B2 * v[i] + (1.0f - B2) * g * g;
+
+	w[i] += rate * (mi * inv_b1t) / (sqrtf(vi * inv_b2t) + eps);
+	m[i] = mi;
+	v[i] = vi;
+	d[i] = 0.0f;
+}
+
 void adam_update_gpu(float *w, float *d, float *m, float *v, float B1, float B2, float eps, float decay, float rate, int n, int batch, int t)
 {
 	TAT(TATPARMS);
 
-	scal_ongpu(n, B1, m, 1);
-	scal_ongpu(n, B2, v, 1);
-	axpy_ongpu(n, -decay*batch, w, 1, d, 1);
-
-	axpy_ongpu(n, (1 - B1), d, 1, m, 1);
-	mul_ongpu(n, d, 1, d, 1);
-	axpy_ongpu(n, (1 - B2), d, 1, v, 1);
-
-	adam_gpu(n, w, m, v, B1, B2, rate, eps, t);
-	fill_ongpu(n, 0, d, 1);
+	const float inv_b1t = 1.0f / (1.0f - powf(B1, t));
+	const float inv_b2t = 1.0f / (1.0f - powf(B2, t));
+	adam_update_kernel<<<cuda_gridsize(n), BLOCK, 0, get_cuda_stream()>>>(n, w, d, m, v, B1, B2, eps, decay, rate, batch, inv_b1t, inv_b2t);
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 

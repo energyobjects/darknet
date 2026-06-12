@@ -1,7 +1,7 @@
 #include "darknet_internal.hpp"
 
 
-__global__ void forward_maxpool_depth_layer_kernel(int n, int w, int h, int c, int out_c, int batch, float *input, float *output, int *indexes)
+__global__ void forward_maxpool_depth_layer_kernel(int n, int w, int h, int c, int out_c, int batch, const float * __restrict__ input, float * __restrict__ output, int * __restrict__ indexes)
 {
 	int id = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (id >= n) return;
@@ -35,7 +35,7 @@ __global__ void forward_maxpool_depth_layer_kernel(int n, int w, int h, int c, i
 }
 
 
-__global__ void backward_maxpool_depth_layer_kernel(int n, int w, int h, int c, int batch, float *delta, float *prev_delta, int *indexes)
+__global__ void backward_maxpool_depth_layer_kernel(int n, int w, int h, int c, int batch, const float * __restrict__ delta, float * __restrict__ prev_delta, const int * __restrict__ indexes)
 {
 	int id = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (id >= n) return;
@@ -45,7 +45,7 @@ __global__ void backward_maxpool_depth_layer_kernel(int n, int w, int h, int c, 
 }
 
 
-__global__ void forward_maxpool_layer_kernel(int n, int in_h, int in_w, int in_c, int stride_x, int stride_y, int size, int pad, float *input, float *output, int *indexes)
+__global__ void forward_maxpool_layer_kernel(int n, int in_h, int in_w, int in_c, int stride_x, int stride_y, int size, int pad, const float * __restrict__ input, float * __restrict__ output, int * __restrict__ indexes)
 {
 	int h = (in_h + pad - size) / stride_y + 1;
 	int w = (in_w + pad - size) / stride_x + 1;
@@ -94,7 +94,7 @@ __global__ void forward_zero_nonmax_kernel(int n, float *input, float *output)
 	if (input[id] != output[id]) output[id] = 0;
 }
 
-__global__ void backward_maxpool_layer_kernel(int n, int in_h, int in_w, int in_c, int stride_x, int stride_y, int size, int pad, float *delta, float *prev_delta, int *indexes)
+__global__ void backward_maxpool_layer_kernel(int n, int in_h, int in_w, int in_c, int stride_x, int stride_y, int size, int pad, const float * __restrict__ delta, float * __restrict__ prev_delta, const int * __restrict__ indexes)
 {
 	int h = (in_h + pad - size) / stride_y + 1;
 	int w = (in_w + pad - size) / stride_x + 1;
@@ -260,7 +260,7 @@ void backward_maxpool_layer_gpu(Darknet::Layer & l, Darknet::NetworkState state)
 
 
 
-__global__ void forward_local_avgpool_layer_kernel(int n, int in_h, int in_w, int in_c, int stride_x, int stride_y, int size, int pad, float *input, float *output)
+__global__ void forward_local_avgpool_layer_kernel(int n, int in_h, int in_w, int in_c, int stride_x, int stride_y, int size, int pad, const float * __restrict__ input, float * __restrict__ output)
 {
 	int h = (in_h + pad - size) / stride_y + 1;
 	int w = (in_w + pad - size) / stride_x + 1;
@@ -301,7 +301,7 @@ __global__ void forward_local_avgpool_layer_kernel(int n, int in_h, int in_w, in
 }
 
 
-__global__ void backward_local_avgpool_layer_kernel(int n, int in_h, int in_w, int in_c, int stride_x, int stride_y, int size, int pad, float *delta, float *prev_delta)
+__global__ void backward_local_avgpool_layer_kernel(int n, int in_h, int in_w, int in_c, int stride_x, int stride_y, int size, int pad, const float * __restrict__ delta, float * __restrict__ prev_delta)
 {
 	int h = (in_h + pad - size) / stride_y + 1;
 	int w = (in_w + pad - size) / stride_x + 1;

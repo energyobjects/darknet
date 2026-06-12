@@ -16,6 +16,19 @@ extern int cuda_debug_sync;
 
 #include "darknet_gpu.hpp"
 
+#ifdef __CUDACC__
+__inline__ __device__
+float warpAllReduceSum(float val) {
+	for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2)
+#if CUDART_VERSION >= 9000
+		val += __shfl_xor_sync(FULL_MASK, val, mask);
+#else
+		val += __shfl_xor(val, mask);
+#endif
+	return val;
+}
+#endif // __CUDACC__
+
 /// Use @ref CHECK_CUDA() instead.
 void check_cuda_error(cudaError_t status, const char * const filename, const char * const funcname, const int line);
 

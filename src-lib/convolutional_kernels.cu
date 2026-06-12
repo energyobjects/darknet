@@ -80,17 +80,6 @@ __global__ void set_zero_kernel(float *src, int size)
 	if (i < size) src[i] = 0;
 }
 
-__inline__ __device__ float warpAllReduceSum(float val)
-{
-	for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2)
-#if CUDART_VERSION >= 9000
-		val += __shfl_xor_sync(0xffffffff, val, mask);
-#else
-		val += __shfl_xor(val, mask);
-#endif
-	return val;
-}
-
 // only if (size % 32 == 0)
 __global__ void reduce_kernel(float *weights, int n, int size, float *mean_arr_gpu)
 {

@@ -473,8 +473,8 @@ __device__ void transpose_32x32_bits_reversed_diagonale(uint32_t *A, uint32_t *B
 	//#pragma unroll
 	//for (i = 0; i < 32; ++i) B[i*n] = A_tmp[i];
 
-	__shared__ uint32_t A_shared[32 * BLOCK_TRANSPOSE32];
-	uint32_t *A_tmp = &A_shared[32 * threadIdx.x];
+	__shared__ uint32_t A_shared[33 * BLOCK_TRANSPOSE32];
+	uint32_t *A_tmp = &A_shared[33 * threadIdx.x];
 
 	int i;
 	#pragma unroll 32
