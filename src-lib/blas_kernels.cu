@@ -1,19 +1,7 @@
 #include "darknet_internal.hpp"
 
 
-__inline__ __device__
-float warpAllReduceSum(float val) {
-	for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2)
-#if CUDART_VERSION >= 9000
-		val += __shfl_xor_sync(0xffffffff, val, mask);
-#else
-		val += __shfl_xor(val, mask);
-#endif
-	return val;
-}
-
-
-__global__ void mean_array_kernel(float *src, int size, float alpha, float *avg)
+__global__ void mean_array_kernel(float * __restrict__ src, int size, float alpha, float * __restrict__ avg)
 {
 	const int i = blockIdx.x*blockDim.x + threadIdx.x;
 	if (i >= size) return;
@@ -34,7 +22,7 @@ void mean_array_gpu(float *src, int size, float alpha, float *avg)
 }
 
 
-__global__ void scale_bias_kernel(float *output, float *scale, int batch, int filters, int spatial, int current_size)
+__global__ void scale_bias_kernel(float * __restrict__ output, const float * __restrict__ scale, int batch, int filters, int spatial, int current_size)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index >= current_size) return;
@@ -55,23 +43,27 @@ void scale_bias_gpu(float *output, float *scale, int batch, int filters, int spa
 }
 
 
-__global__ void backward_scale_kernel(float *x_norm, float *delta, int batch, int n, int size, float *scale_updates)
+__global__ void backward_scale_kernel(const float * __restrict__ x_norm, const float * __restrict__ delta, int batch, int n, int size, float * __restrict__ scale_updates)
 {
-	__shared__ float part[BLOCK];
-	int i,b;
+	__shared__ float part[BLOCK / WARP_SIZE];
+	int i, b;
 	int filter = blockIdx.x;
 	int p = threadIdx.x;
 	float sum = 0;
-	for(b = 0; b < batch; ++b){
-		for(i = 0; i < size; i += BLOCK){
+	for (b = 0; b < batch; ++b) {
+		for (i = 0; i < size; i += BLOCK) {
 			int index = p + i + size*(filter + n*b);
 			sum += (p+i < size) ? delta[index]*x_norm[index] : 0;
 		}
 	}
-	part[p] = sum;
+	sum = warpAllReduceSum(sum);
+	if ((p % WARP_SIZE) == 0)
+		part[p / WARP_SIZE] = sum;
 	__syncthreads();
 	if (p == 0) {
-		for(i = 0; i < BLOCK; ++i) scale_updates[filter] += part[i];
+		float total = 0;
+		for (i = 0; i < BLOCK / WARP_SIZE; ++i) total += part[i];
+		scale_updates[filter] += total;
 	}
 }
 
@@ -83,7 +75,7 @@ void backward_scale_gpu(float *x_norm, float *delta, int batch, int n, int size,
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void add_bias_kernel(float *output, float *biases, int batch, int filters, int spatial, int current_size)
+__global__ void add_bias_kernel(float * __restrict__ output, const float * __restrict__ biases, int batch, int filters, int spatial, int current_size)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index >= current_size) return;
@@ -103,23 +95,27 @@ void add_bias_gpu(float *output, float *biases, int batch, int filters, int spat
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void backward_bias_kernel(float *bias_updates, float *delta, int batch, int n, int size)
+__global__ void backward_bias_kernel(float * __restrict__ bias_updates, const float * __restrict__ delta, int batch, int n, int size)
 {
-	__shared__ float part[BLOCK];
-	int i,b;
+	__shared__ float part[BLOCK / WARP_SIZE];
+	int i, b;
 	int filter = blockIdx.x;
 	int p = threadIdx.x;
 	float sum = 0;
-	for(b = 0; b < batch; ++b){
-		for(i = 0; i < size; i += BLOCK){
+	for (b = 0; b < batch; ++b) {
+		for (i = 0; i < size; i += BLOCK) {
 			int index = p + i + size*(filter + n*b);
 			sum += (p+i < size) ? delta[index] : 0;
 		}
 	}
-	part[p] = sum;
+	sum = warpAllReduceSum(sum);
+	if ((p % WARP_SIZE) == 0)
+		part[p / WARP_SIZE] = sum;
 	__syncthreads();
 	if (p == 0) {
-		for(i = 0; i < BLOCK; ++i) bias_updates[filter] += part[i];
+		float total = 0;
+		for (i = 0; i < BLOCK / WARP_SIZE; ++i) total += part[i];
+		bias_updates[filter] += total;
 	}
 }
 
@@ -131,7 +127,7 @@ void backward_bias_gpu(float *bias_updates, float *delta, int batch, int n, int 
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void adam_kernel(int N, float *x, float *m, float *v, float B1, float B2, float rate, float eps, int t)
+__global__ void adam_kernel(int N, float * __restrict__ x, const float * __restrict__ m, const float * __restrict__ v, float B1, float B2, float rate, float eps, int t)
 {
 	int index = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (index >= N) return;
@@ -150,24 +146,35 @@ void adam_gpu(int n, float *x, float *m, float *v, float B1, float B2, float rat
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
+__global__ void adam_update_kernel(int n, float * __restrict__ w, float * __restrict__ d,
+	float * __restrict__ m, float * __restrict__ v,
+	float B1, float B2, float eps, float decay, float rate, int batch,
+	float inv_b1t, float inv_b2t)
+{
+	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+
+	const float g  = d[i] - decay * batch * w[i];
+	const float mi = B1 * m[i] + (1.0f - B1) * g;
+	const float vi = B2 * v[i] + (1.0f - B2) * g * g;
+
+	w[i] += rate * (mi * inv_b1t) / (sqrtf(vi * inv_b2t) + eps);
+	m[i] = mi;
+	v[i] = vi;
+	d[i] = 0.0f;
+}
+
 void adam_update_gpu(float *w, float *d, float *m, float *v, float B1, float B2, float eps, float decay, float rate, int n, int batch, int t)
 {
 	TAT(TATPARMS);
 
-	scal_ongpu(n, B1, m, 1);
-	scal_ongpu(n, B2, v, 1);
-	axpy_ongpu(n, -decay*batch, w, 1, d, 1);
-
-	axpy_ongpu(n, (1 - B1), d, 1, m, 1);
-	mul_ongpu(n, d, 1, d, 1);
-	axpy_ongpu(n, (1 - B2), d, 1, v, 1);
-
-	adam_gpu(n, w, m, v, B1, B2, rate, eps, t);
-	fill_ongpu(n, 0, d, 1);
+	const float inv_b1t = 1.0f / (1.0f - powf(B1, t));
+	const float inv_b2t = 1.0f / (1.0f - powf(B2, t));
+	adam_update_kernel<<<cuda_gridsize(n), BLOCK, 0, get_cuda_stream()>>>(n, w, d, m, v, B1, B2, eps, decay, rate, batch, inv_b1t, inv_b2t);
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void normalize_kernel(int N, float *x, float *mean, float *variance, int batch, int filters, int spatial)
+__global__ void normalize_kernel(int N, float * __restrict__ x, const float * __restrict__ mean, const float * __restrict__ variance, int batch, int filters, int spatial)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index >= N) return;
@@ -187,7 +194,7 @@ void normalize_gpu(float *x, float *mean, float *variance, int batch, int filter
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void normalize_delta_kernel(int N, float *x, float *mean, float *variance, float *mean_delta, float *variance_delta, int batch, int filters, int spatial, float *delta)
+__global__ void normalize_delta_kernel(int N, const float * __restrict__ x, const float * __restrict__ mean, const float * __restrict__ variance, const float * __restrict__ mean_delta, const float * __restrict__ variance_delta, int batch, int filters, int spatial, float * __restrict__ delta)
 {
 	int index = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (index >= N) return;
@@ -231,60 +238,59 @@ __global__ void accumulate_kernel(float *x, int n, int groups, float *sum)
 	}
 }
 
-__global__ void fast_mean_delta_kernel(float *delta, float *variance, int batch, int filters, int spatial, float *mean_delta)
+__global__ void fast_mean_delta_kernel(const float * __restrict__ delta, const float * __restrict__ variance, int batch, int filters, int spatial, float * __restrict__ mean_delta)
 {
-	const int threads = BLOCK;
-	__shared__ float local[threads];
+	__shared__ float local[BLOCK / WARP_SIZE];
 
 	int id = threadIdx.x;
-	local[id] = 0;
+	float sum = 0;
 
 	int filter = blockIdx.x;
 
 	int i, j;
-	for(j = 0; j < batch; ++j){
-		for(i = 0; i < spatial; i += threads){
+	for (j = 0; j < batch; ++j) {
+		for (i = 0; i < spatial; i += BLOCK) {
 			int index = j*spatial*filters + filter*spatial + i + id;
-			local[id] += (i+id < spatial) ? delta[index] : 0;
+			sum += (i+id < spatial) ? delta[index] : 0;
 		}
 	}
+	sum = warpAllReduceSum(sum);
+	if ((id % WARP_SIZE) == 0)
+		local[id / WARP_SIZE] = sum;
 	__syncthreads();
 
-	if(id == 0){
-		mean_delta[filter] = 0;
-		for(i = 0; i < threads; ++i){
-			mean_delta[filter] += local[i];
-		}
-		mean_delta[filter] *= (-1.F/sqrtf(variance[filter] + .000001f));
+	if (id == 0) {
+		float total = 0;
+		for (i = 0; i < BLOCK / WARP_SIZE; ++i) total += local[i];
+		mean_delta[filter] = total * (-1.F/sqrtf(variance[filter] + .000001f));
 	}
 }
 
-__global__ void  fast_variance_delta_kernel(float *x, float *delta, float *mean, float *variance, int batch, int filters, int spatial, float *variance_delta)
+__global__ void  fast_variance_delta_kernel(const float * __restrict__ x, const float * __restrict__ delta, const float * __restrict__ mean, const float * __restrict__ variance, int batch, int filters, int spatial, float * __restrict__ variance_delta)
 {
-	const int threads = BLOCK;
-	__shared__ float local[threads];
+	__shared__ float local[BLOCK / WARP_SIZE];
 
 	int id = threadIdx.x;
-	local[id] = 0;
+	float sum = 0;
 
 	int filter = blockIdx.x;
 
 	int i, j;
-	for(j = 0; j < batch; ++j){
-		for(i = 0; i < spatial; i += threads){
+	for (j = 0; j < batch; ++j) {
+		for (i = 0; i < spatial; i += BLOCK) {
 			int index = j*spatial*filters + filter*spatial + i + id;
-
-			local[id] += (i+id < spatial) ? delta[index]*(x[index] - mean[filter]) : 0;
+			sum += (i+id < spatial) ? delta[index]*(x[index] - mean[filter]) : 0;
 		}
 	}
+	sum = warpAllReduceSum(sum);
+	if ((id % WARP_SIZE) == 0)
+		local[id / WARP_SIZE] = sum;
 	__syncthreads();
 
-	if(id == 0){
-		variance_delta[filter] = 0;
-		for(i = 0; i < threads; ++i){
-			variance_delta[filter] += local[i];
-		}
-		variance_delta[filter] *= -.5 * powf(variance[filter] + .000001f, (float)(-3./2.));
+	if (id == 0) {
+		float total = 0;
+		for (i = 0; i < BLOCK / WARP_SIZE; ++i) total += local[i];
+		variance_delta[filter] = total * (-.5f * powf(variance[filter] + .000001f, (float)(-3./2.)));
 	}
 }
 
@@ -418,7 +424,7 @@ __global__ void axpy_kernel(int N, float ALPHA, float *X, int OFFX, int INCX,  f
 	if(i < N) Y[OFFY+i*INCY] += ALPHA*X[OFFX+i*INCX];
 }
 
-__global__ void pow_kernel(int N, float ALPHA, float *X, int INCX, float *Y, int INCY)
+__global__ void pow_kernel(int N, float ALPHA, const float * __restrict__ X, int INCX, float * __restrict__ Y, int INCY)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if(i < N) Y[i*INCY] = powf(X[i*INCX], ALPHA);
@@ -486,7 +492,7 @@ __global__ void copy_kernel(int N,  float *X, int OFFX, int INCX, float *Y, int 
 	if(i < N) Y[i*INCY + OFFY] = X[i*INCX + OFFX];
 }
 
-__global__ void simple_copy_kernel(int size, float *src, float *dst)
+__global__ void simple_copy_kernel(int size, const float * __restrict__ src, float * __restrict__ dst)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < size)
@@ -500,30 +506,30 @@ __global__ void mul_kernel(int N, float *X, int INCX, float *Y, int INCY)
 }
 
 
-__global__ void  fast_mean_kernel(float *x, int batch, int filters, int spatial, float *mean)
+__global__ void  fast_mean_kernel(const float * __restrict__ x, int batch, int filters, int spatial, float * __restrict__ mean)
 {
-	const int threads = BLOCK;
-	__shared__ float local[threads];
+	__shared__ float local[BLOCK / WARP_SIZE];
 
 	int id = threadIdx.x;
-	local[id] = 0;
+	float sum = 0;
 
 	int filter = blockIdx.x;
 
 	int i, j;
-	for(j = 0; j < batch; ++j){
-		for(i = 0; i < spatial; i += threads){
+	for (j = 0; j < batch; ++j) {
+		for (i = 0; i < spatial; i += BLOCK) {
 			int index = j*spatial*filters + filter*spatial + i + id;
-			local[id] += (i+id < spatial) ? x[index] : 0;
+			sum += (i+id < spatial) ? x[index] : 0;
 		}
 	}
+	sum = warpAllReduceSum(sum);
+	if ((id % WARP_SIZE) == 0)
+		local[id / WARP_SIZE] = sum;
 	__syncthreads();
 
-	if(id == 0){
+	if (id == 0) {
 		float mean_tmp = 0;
-		for(i = 0; i < threads; ++i){
-			mean_tmp += local[i];
-		}
+		for (i = 0; i < BLOCK / WARP_SIZE; ++i) mean_tmp += local[i];
 		mean_tmp /= spatial * batch;
 		mean[filter] = mean_tmp;
 	}
@@ -537,32 +543,31 @@ void fast_mean_gpu(float *x, int batch, int filters, int spatial, float *mean)
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void  fast_variance_kernel(float *x, float *mean, int batch, int filters, int spatial, float *variance)
+__global__ void  fast_variance_kernel(const float * __restrict__ x, const float * __restrict__ mean, int batch, int filters, int spatial, float * __restrict__ variance)
 {
-	const int threads = BLOCK;
-	__shared__ float local[threads];
+	__shared__ float local[BLOCK / WARP_SIZE];
 
 	int id = threadIdx.x;
-	local[id] = 0;
+	float sum = 0;
 
 	int filter = blockIdx.x;
 
 	int i, j;
-	for(j = 0; j < batch; ++j){
-		for(i = 0; i < spatial; i += threads){
+	for (j = 0; j < batch; ++j) {
+		for (i = 0; i < spatial; i += BLOCK) {
 			int index = j*spatial*filters + filter*spatial + i + id;
-
 			const float d = x[index] - mean[filter];
-			local[id] += (i+id < spatial) ? d * d : 0;
+			sum += (i+id < spatial) ? d * d : 0;
 		}
 	}
+	sum = warpAllReduceSum(sum);
+	if ((id % WARP_SIZE) == 0)
+		local[id / WARP_SIZE] = sum;
 	__syncthreads();
 
-	if(id == 0){
+	if (id == 0) {
 		float variance_tmp = 0;
-		for(i = 0; i < threads; ++i){
-			variance_tmp += local[i];
-		}
+		for (i = 0; i < BLOCK / WARP_SIZE; ++i) variance_tmp += local[i];
 		variance_tmp /= (spatial * batch);// -1);
 		variance[filter] = variance_tmp;
 	}
@@ -577,31 +582,31 @@ void fast_variance_gpu(float *x, float *mean, int batch, int filters, int spatia
 }
 
 
-__global__ void  fast_v_cbn_kernel(const float *x, float *mean, int batch, int filters, int spatial, int minibatch_index, int max_minibatch_index, float *m_avg, float *v_avg, float *variance,
+__global__ void  fast_v_cbn_kernel(const float * __restrict__ x, float * __restrict__ mean, int batch, int filters, int spatial, int minibatch_index, int max_minibatch_index, float * __restrict__ m_avg, float * __restrict__ v_avg, float * __restrict__ variance,
 	const float alpha, float *rolling_mean_gpu, float *rolling_variance_gpu, int inverse_variance, float epsilon)
 {
-	const int threads = BLOCK;
-	__shared__ float local[threads];
+	__shared__ float local[BLOCK / WARP_SIZE];
 
 	int id = threadIdx.x;
-	local[id] = 0;
+	float sum = 0;
 
 	int filter = blockIdx.x;
 
 	int i, j;
 	for (j = 0; j < batch; ++j) {
-		for (i = 0; i < spatial; i += threads) {
+		for (i = 0; i < spatial; i += BLOCK) {
 			int index = j*spatial*filters + filter*spatial + i + id;
-
-			local[id] += (i + id < spatial) ? x[index] * x[index] : 0;
+			sum += (i + id < spatial) ? x[index] * x[index] : 0;
 		}
 	}
+	sum = warpAllReduceSum(sum);
+	if ((id % WARP_SIZE) == 0)
+		local[id / WARP_SIZE] = sum;
 	__syncthreads();
 
 	if (id == 0) {
 		float v_tmp = 0;
-		v_tmp = 0;
-		for (i = 0; i < threads; ++i) {
+		for (i = 0; i < BLOCK / WARP_SIZE; ++i) {
 			v_tmp += local[i];
 		}
 		v_tmp /= (spatial * batch - 1);
@@ -638,7 +643,7 @@ void fast_v_cbn_gpu(const float *x, float *mean, int batch, int filters, int spa
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void inverse_variance_kernel(int size, float *src, float *dst, float epsilon)
+__global__ void inverse_variance_kernel(int size, const float * __restrict__ src, float * __restrict__ dst, float epsilon)
 {
 	int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < size)
@@ -654,7 +659,7 @@ void inverse_variance_ongpu(int size, float *src, float *dst, float epsilon)
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void normalize_scale_bias_kernel(int N, float *x, float *mean, float *variance, float *scales, float *biases, int batch, int filters, int spatial, int inverse_variance, float epsilon)
+__global__ void normalize_scale_bias_kernel(int N, float * __restrict__ x, const float * __restrict__ mean, const float * __restrict__ variance, const float * __restrict__ scales, const float * __restrict__ biases, int batch, int filters, int spatial, int inverse_variance, float epsilon)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index >= N) return;
@@ -1237,7 +1242,7 @@ void input_shortcut_gpu(float *in, int batch, int w1, int h1, int c1, float *add
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void smooth_l1_kernel(int n, float *pred, float *truth, float *delta, float *error)
+__global__ void smooth_l1_kernel(int n, const float * __restrict__ pred, const float * __restrict__ truth, float * __restrict__ delta, float * __restrict__ error)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if(i < n){
@@ -1262,7 +1267,7 @@ void smooth_l1_gpu(int n, float *pred, float *truth, float *delta, float *error)
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void softmax_x_ent_kernel(int n, float *pred, float *truth, float *delta, float *error)
+__global__ void softmax_x_ent_kernel(int n, const float * __restrict__ pred, const float * __restrict__ truth, float * __restrict__ delta, float * __restrict__ error)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i < n) {
@@ -1281,7 +1286,7 @@ void softmax_x_ent_gpu(int n, float *pred, float *truth, float *delta, float *er
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void l2_kernel(int n, float *pred, float *truth, float *delta, float *error)
+__global__ void l2_kernel(int n, const float * __restrict__ pred, const float * __restrict__ truth, float * __restrict__ delta, float * __restrict__ error)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if(i < n){
@@ -1335,7 +1340,7 @@ void weighted_delta_gpu(float *a, float *b, float *s, float *da, float *db, floa
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void mult_add_into_kernel(int n, float *a, float *b, float *c)
+__global__ void mult_add_into_kernel(int n, const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ c)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if(i < n){
@@ -1427,7 +1432,7 @@ void softmax_gpu_new_api(float *input, int n, int batch, int batch_offset, int g
 }
 
 
-__global__ void upsample_kernel(size_t N, float *x, int w, int h, int c, int batch, int stride, int forward, float scale, float *out)
+__global__ void upsample_kernel(size_t N, float * __restrict__ x, int w, int h, int c, int batch, int stride, int forward, float scale, float * __restrict__ out)
 {
 	size_t i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i >= N) return;
@@ -1599,7 +1604,7 @@ void add_3_arrays_activate(float *a1, float *a2, float *a3, size_t size, ACTIVAT
 }
 
 
-__global__ void sum_of_mults_kernel(float *a1, float *a2, float *b1, float *b2, size_t size, float *dst)
+__global__ void sum_of_mults_kernel(const float * __restrict__ a1, const float * __restrict__ a2, const float * __restrict__ b1, const float * __restrict__ b2, size_t size, float * __restrict__ dst)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < size) {
@@ -1617,7 +1622,7 @@ void sum_of_mults(float *a1, float *a2, float *b1, float *b2,  size_t size, floa
 }
 
 
-__global__ void activate_and_mult_kernel(float *a1, float *a2, size_t size, ACTIVATION a, float *dst)
+__global__ void activate_and_mult_kernel(const float * __restrict__ a1, const float * __restrict__ a2, size_t size, ACTIVATION a, float * __restrict__ dst)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < size) {
@@ -1643,7 +1648,7 @@ void activate_and_mult(float *a1, float *a2, size_t size, ACTIVATION a, float *d
 
 
 
-__global__ void scale_channels_kernel(float *in_w_h_c, int size, int channel_size, int batch_size, int scale_wh, float *scales_c, float *out)
+__global__ void scale_channels_kernel(const float * __restrict__ in_w_h_c, int size, int channel_size, int batch_size, int scale_wh, const float * __restrict__ scales_c, float * __restrict__ out)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < size) {
@@ -1671,9 +1676,10 @@ void scale_channels_gpu(float *in_w_h_c, int size, int channel_size, int batch_s
 
 
 
-__global__ void backward_scale_channels_kernel(float *in_w_h_c_delta, int size, int channel_size, int batch_size, int scale_wh,
-	float *in_scales_c, float *out_from_delta,
-	float *in_from_output, float *out_state_delta)
+__global__ void backward_scale_channels_kernel(const float * __restrict__ in_w_h_c_delta, int size, int channel_size, int batch_size, int scale_wh,
+	const float * __restrict__ in_scales_c, float * __restrict__ out_from_delta,
+	const float * __restrict__ in_from_output, float * __restrict__ out_state_delta,
+	float inv_channel_size)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 
@@ -1684,7 +1690,7 @@ __global__ void backward_scale_channels_kernel(float *in_w_h_c_delta, int size, 
 			int osd_index = index % channel_size + (index / batch_size)*channel_size;
 
 			//out_state_delta[osd_index] += in_w_h_c_delta[index] * in_from_output[index]; // l.delta * from  (should be divided by channel_size?)
-			atomicAdd(&out_state_delta[osd_index], in_w_h_c_delta[index] * in_from_output[index] / channel_size); // l.delta * from
+			atomicAdd(&out_state_delta[osd_index], in_w_h_c_delta[index] * in_from_output[index] * inv_channel_size); // l.delta * from
 
 			out_from_delta[index] += in_scales_c[osd_index] * in_w_h_c_delta[index]; // input * l.delta  // atomic isn't required here
 
@@ -1725,13 +1731,14 @@ void backward_scale_channels_gpu(float *in_w_h_c_delta, int size, int channel_si
 	const int num_blocks = get_number_of_blocks(size, block_size);
 	backward_scale_channels_kernel <<<num_blocks, block_size, 0, get_cuda_stream() >>> (in_w_h_c_delta, size, channel_size, batch_size, scale_wh,
 		in_scales_c, out_from_delta,
-		in_from_output, out_state_delta);
+		in_from_output, out_state_delta,
+		1.0f / channel_size);
 
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
 
-__global__ void sam_kernel(float *in_w_h_c, int size, int channel_size, float *scales_c, float *out)
+__global__ void sam_kernel(const float * __restrict__ in_w_h_c, int size, int channel_size, const float * __restrict__ scales_c, float * __restrict__ out)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < size) {
@@ -1750,9 +1757,9 @@ void sam_gpu(float *in_w_h_c, int size, int channel_size, float *scales_c, float
 }
 
 
-__global__ void backward_sam_kernel(float *in_w_h_c_delta, int size, int channel_size,
-	float *in_scales_c, float *out_from_delta,
-	float *in_from_output, float *out_state_delta)
+__global__ void backward_sam_kernel(const float * __restrict__ in_w_h_c_delta, int size, int channel_size,
+	const float * __restrict__ in_scales_c, float * __restrict__ out_from_delta,
+	const float * __restrict__ in_from_output, float * __restrict__ out_state_delta)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index < size) {

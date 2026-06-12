@@ -85,7 +85,7 @@ __global__ void set_scales_dropblock_kernel(float *drop_blocks_scale, int block_
 	drop_blocks_scale[index] = scale;
 }
 
-__global__ void scale_dropblock_kernel(float *output, int size, int outputs, float *drop_blocks_scale)
+__global__ void scale_dropblock_kernel(float * __restrict__ output, int size, int outputs, const float * __restrict__ drop_blocks_scale)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index >= size) return;
@@ -95,7 +95,7 @@ __global__ void scale_dropblock_kernel(float *output, int size, int outputs, flo
 }
 
 
-__global__ void backward_dropblock_kernel(float *pass, float *delta, int size)
+__global__ void backward_dropblock_kernel(const float * __restrict__ pass, float * __restrict__ delta, int size)
 {
 	const int index = blockIdx.x*blockDim.x + threadIdx.x;
 	if (index >= size) return;
@@ -104,7 +104,7 @@ __global__ void backward_dropblock_kernel(float *pass, float *delta, int size)
 }
 
 
-__global__ void yoloswag420blazeit360noscope(float *input, int size, float *rand, float prob, float scale)
+__global__ void yoloswag420blazeit360noscope(float * __restrict__ input, int size, const float * __restrict__ rand, float prob, float scale)
 {
 	int id = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if(id < size) input[id] = (rand[id] < prob) ? 0 : input[id]*scale;

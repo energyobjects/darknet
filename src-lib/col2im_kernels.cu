@@ -3,12 +3,12 @@
 // src: https://github.com/BVLC/caffe/blob/master/src/caffe/util/im2col.cu
 // You may also want to read: https://github.com/BVLC/caffe/blob/master/LICENSE
 
-__global__ void col2im_gpu_kernel(const int n, const float* data_col,
+__global__ void col2im_gpu_kernel(const int n, const float * __restrict__ data_col,
 		const int height, const int width, const int ksize,
 		const int pad,
 		const int stride,
 		const int height_col, const int width_col,
-		float *data_im)
+		float * __restrict__ data_im)
 {
 	for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < n; index += blockDim.x * gridDim.x)
 	{
@@ -74,14 +74,14 @@ for (int i = blockIdx.x * blockDim.x + threadIdx.x; \
 	i += blockDim.x * gridDim.x)
 
 // https://github.com/BVLC/caffe/blob/master/src/caffe/util/im2col.cu
-__global__ void col2im_gpu_kernel_ext(const int n, const float* data_col,
+__global__ void col2im_gpu_kernel_ext(const int n, const float * __restrict__ data_col,
 	const int height, const int width, const int channels,
 	const int kernel_h, const int kernel_w,
 	const int pad_h, const int pad_w,
 	const int stride_h, const int stride_w,
 	const int dilation_h, const int dilation_w,
 	const int height_col, const int width_col,
-	float* data_im)
+	float * __restrict__ data_im)
 {
 	// CUDA: grid stride looping
 	CUDA_KERNEL_LOOP(index, n)
