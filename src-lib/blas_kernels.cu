@@ -212,30 +212,31 @@ void normalize_delta_gpu(float *x, float *mean, float *variance, float *mean_del
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void  variance_delta_kernel(float *x, float *delta, float *mean, float *variance, int batch, int filters, int spatial, float *variance_delta)
+__global__ void  variance_delta_kernel(const float * __restrict__ x, const float * __restrict__ delta, const float * __restrict__ mean, const float * __restrict__ variance, int batch, int filters, int spatial, float * __restrict__ variance_delta)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i >= filters) return;
 	int j,k;
-	variance_delta[i] = 0;
+	float sum = 0;
 	for(j = 0; j < batch; ++j){
 		for(k = 0; k < spatial; ++k){
 			int index = j*filters*spatial + i*spatial + k;
-			variance_delta[i] += delta[index]*(x[index] - mean[i]);
+			sum += delta[index]*(x[index] - mean[i]);
 		}
 	}
-	variance_delta[i] *= -.5 * powf(variance[i] + .000001f, (float)(-3./2.));
+	variance_delta[i] = sum * (-.5f * powf(variance[i] + .000001f, (float)(-3./2.)));
 }
 
-__global__ void accumulate_kernel(float *x, int n, int groups, float *sum)
+__global__ void accumulate_kernel(const float * __restrict__ x, int n, int groups, float * __restrict__ sum)
 {
 	int k;
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i >= groups) return;
-	sum[i] = 0;
+	float total = 0;
 	for(k = 0; k < n; ++k){
-		sum[i] += x[k*groups + i];
+		total += x[k*groups + i];
 	}
+	sum[i] = total;
 }
 
 __global__ void fast_mean_delta_kernel(const float * __restrict__ delta, const float * __restrict__ variance, int batch, int filters, int spatial, float * __restrict__ mean_delta)
@@ -295,19 +296,19 @@ __global__ void  fast_variance_delta_kernel(const float * __restrict__ x, const 
 }
 
 
-__global__ void mean_delta_kernel(float *delta, float *variance, int batch, int filters, int spatial, float *mean_delta)
+__global__ void mean_delta_kernel(const float * __restrict__ delta, const float * __restrict__ variance, int batch, int filters, int spatial, float * __restrict__ mean_delta)
 {
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i >= filters) return;
 	int j,k;
-	mean_delta[i] = 0;
+	float sum = 0;
 	for (j = 0; j < batch; ++j) {
 		for (k = 0; k < spatial; ++k) {
 			int index = j*filters*spatial + i*spatial + k;
-			mean_delta[i] += delta[index];
+			sum += delta[index];
 		}
 	}
-	mean_delta[i] *= (-1.F/sqrtf(variance[i] + .000001f));
+	mean_delta[i] = sum * (-1.F/sqrtf(variance[i] + .000001f));
 }
 
 void mean_delta_gpu(float *delta, float *variance, int batch, int filters, int spatial, float *mean_delta)
@@ -334,37 +335,37 @@ void fast_variance_delta_gpu(float *x, float *delta, float *mean, float *varianc
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
-__global__ void  mean_kernel(float *x, int batch, int filters, int spatial, float *mean)
+__global__ void  mean_kernel(const float * __restrict__ x, int batch, int filters, int spatial, float * __restrict__ mean)
 {
 	float scale = 1.F/(batch * spatial);
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i >= filters) return;
 	int j,k;
-	mean[i] = 0;
+	float sum = 0;
 	for(j = 0; j < batch; ++j){
 		for(k = 0; k < spatial; ++k){
 			int index = j*filters*spatial + i*spatial + k;
-			mean[i] += x[index];
+			sum += x[index];
 		}
 	}
-	mean[i] *= scale;
+	mean[i] = sum * scale;
 }
 
-__global__ void variance_kernel(float *x, float *mean, int batch, int filters, int spatial, float *variance)
+__global__ void variance_kernel(const float * __restrict__ x, const float * __restrict__ mean, int batch, int filters, int spatial, float * __restrict__ variance)
 {
 	float scale = 1.F/(batch * spatial - 1);
 	int j,k;
 	int i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i >= filters) return;
-	variance[i] = 0;
+	float sum = 0;
 	for(j = 0; j < batch; ++j){
 		for(k = 0; k < spatial; ++k){
 			int index = j*filters*spatial + i*spatial + k;
 			const float d = x[index] - mean[i];
-			variance[i] += d * d;
+			sum += d * d;
 		}
 	}
-	variance[i] *= scale;
+	variance[i] = sum * scale;
 }
 
 __global__ void reorg_kernel(int N, float *x, int w, int h, int c, int batch, int stride, int forward, float *out)
@@ -1432,7 +1433,7 @@ void softmax_gpu_new_api(float *input, int n, int batch, int batch_offset, int g
 }
 
 
-__global__ void upsample_kernel(size_t N, float * __restrict__ x, int w, int h, int c, int batch, int stride, int forward, float scale, float * __restrict__ out)
+__global__ void upsample_kernel(size_t N, const float * __restrict__ x, int w, int h, int c, int batch, int stride, float scale, float * __restrict__ out)
 {
 	size_t i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
 	if (i >= N) return;
@@ -1451,17 +1452,48 @@ __global__ void upsample_kernel(size_t N, float * __restrict__ x, int w, int h, 
 
 	int in_index = b*w*h*c + in_c*w*h + in_h*w + in_w;
 
+	out[out_index] += scale * x[in_index];
+}
 
-	if (forward) out[out_index] += scale * x[in_index];
-	else atomicAdd(x + in_index, scale * out[out_index]);
+// backward pass as a gather: one thread per *input* cell sums its
+// stride*stride output cells, so no atomics are needed
+__global__ void upsample_backward_kernel(size_t N, float * __restrict__ x, int w, int h, int c, int batch, int stride, float scale, const float * __restrict__ out)
+{
+	size_t i = (blockIdx.x + blockIdx.y*gridDim.x) * blockDim.x + threadIdx.x;
+	if (i >= N) return;
+
+	const int in_w = i % w;
+	size_t j = i / w;
+	const int in_h = j % h;
+	j = j / h;
+	const int in_c = j % c;
+	const int b = (int)(j / c);
+
+	const int out_row = w * stride;
+	const float *src = out + ((size_t)(b*c + in_c) * h * stride) * out_row;
+
+	float sum = 0;
+	for (int dy = 0; dy < stride; ++dy) {
+		const int oy = in_h*stride + dy;
+		for (int dx = 0; dx < stride; ++dx) {
+			sum += src[oy*out_row + in_w*stride + dx];
+		}
+	}
+	x[i] += scale * sum;
 }
 
 void upsample_gpu(float *in, int w, int h, int c, int batch, int stride, int forward, float scale, float *out)
 {
 	TAT(TATPARMS);
 
-	size_t size = w*h*c*batch*stride*stride;
-	upsample_kernel <<<cuda_gridsize(size), BLOCK, 0, get_cuda_stream() >>>(size, in, w, h, c, batch, stride, forward, scale, out);
+	if (forward) {
+		size_t size = (size_t)w*h*c*batch*stride*stride;
+		upsample_kernel <<<cuda_gridsize(size), BLOCK, 0, get_cuda_stream() >>>(size, in, w, h, c, batch, stride, scale, out);
+	}
+	else {
+		size_t size = (size_t)w*h*c*batch;
+		upsample_backward_kernel <<<cuda_gridsize(size), BLOCK, 0, get_cuda_stream() >>>(size, in, w, h, c, batch, stride, scale, out);
+	}
 	CHECK_CUDA(cudaPeekAtLastError());
 }
 
@@ -1482,21 +1514,27 @@ void softmax_tree_gpu(float *input, int spatial, int batch, int stride, float te
 {
 	TAT(TATPARMS);
 
-	int *tree_groups_size = cuda_make_int_array_new_api(hier.group_size, hier.groups);
-	int *tree_groups_offset = cuda_make_int_array_new_api(hier.group_offset, hier.groups);
-	/*
-	static int *tree_groups_size = 0;
-	static int *tree_groups_offset = 0;
-	if(!tree_groups_size){
-	tree_groups_size = cuda_make_int_array(hier.group_size, hier.groups);
-	tree_groups_offset = cuda_make_int_array(hier.group_offset, hier.groups);
+	// cache the device copies of the group tables; re-upload only when the
+	// tree changes (the tables are fixed for the lifetime of a network)
+	static int *tree_groups_size = nullptr;
+	static int *tree_groups_offset = nullptr;
+	static int *cached_group_size = nullptr;
+	static int *cached_group_offset = nullptr;
+	static int cached_groups = 0;
+	if (cached_group_size != hier.group_size || cached_group_offset != hier.group_offset || cached_groups != hier.groups)
+	{
+		if (tree_groups_size) cuda_free((float *)tree_groups_size);
+		if (tree_groups_offset) cuda_free((float *)tree_groups_offset);
+		tree_groups_size = cuda_make_int_array_new_api(hier.group_size, hier.groups);
+		tree_groups_offset = cuda_make_int_array_new_api(hier.group_offset, hier.groups);
+		cached_group_size = hier.group_size;
+		cached_group_offset = hier.group_offset;
+		cached_groups = hier.groups;
 	}
-	*/
+
 	int num = spatial*batch*hier.groups;
 	softmax_tree_kernel <<<cuda_gridsize(num), BLOCK, 0, get_cuda_stream() >>>(input, spatial, batch, stride, temp, output, hier.groups, tree_groups_size, tree_groups_offset);
 	CHECK_CUDA(cudaPeekAtLastError());
-	cuda_free((float *)tree_groups_size);
-	cuda_free((float *)tree_groups_offset);
 }
 
 
@@ -1561,17 +1599,20 @@ int is_nan_or_inf(float *input, size_t size)
 {
 	TAT(TATPARMS);
 
-	int *pinned_return;
-	CHECK_CUDA(cudaHostAlloc(&pinned_return, sizeof(int), cudaHostRegisterMapped));
+	// the pinned flag is allocated once and reused; freed at process exit
+	static int *pinned_return = nullptr;
+	if (!pinned_return)
+	{
+		CHECK_CUDA(cudaHostAlloc(&pinned_return, sizeof(int), cudaHostRegisterMapped));
+	}
 	*pinned_return = 0;
 
 	const int block_size = BLOCK;
 	const int num_blocks = get_number_of_blocks(size, block_size);
 	is_nan_or_inf_kernel <<<num_blocks, block_size, 0, get_cuda_stream() >>>(input, size, pinned_return);
-	CHECK_CUDA(cudaDeviceSynchronize());
+	CHECK_CUDA(cudaStreamSynchronize(get_cuda_stream()));
 	int ret_val = *pinned_return;
 
-	CHECK_CUDA(cudaFreeHost(pinned_return));
 	return ret_val;
 }
 
